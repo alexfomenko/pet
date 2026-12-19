@@ -5,74 +5,13 @@ const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const busboy = require('busboy');
 const {v4: uuidv4} = require('uuid');
+const pool = require('./db');
 let url =  require("url");
 
 let port = 3000;
 const SECRET = 'super_secret_key';
 
-const DATA_DIR = path.join(__dirname, 'json');
-const NOTES_FILE = path.join(DATA_DIR, 'notes.json');
-const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const AVATARS_DIR = path.join(__dirname, 'uploads', 'avatars');
-
-let notes = [];
-let users = [{ id: '1', email: 'test@mail.com', password: bcrypt.hashSync('123456', 10)}];
-let companies = [{
-    slug: "kedi",
-    name: "Kedi",
-    location: "Turkey, Istanbul",
-    employees: "201-2000",
-    workFormat: "Hybrid/Remote",
-    languages: "English/Turkish",
-    avgInterviewTime: "12 days",
-    description: " Kedi is a product-driven company building digital tools for modern teams. The visual style of this page follows the same clean pattern as your screenshot: light background, white cards, soft borders, rounded corners, restrained typography, and one clear blue call-to-action.\n" +
-        "The page is structured so the user instantly sees the company identity, rating, core facts, and detailed information without visual overload. It works well for platforms with reviews, employer branding, or public company profiles."
-},
-    {
-        slug: "kopek",
-        name: "Kopek",
-        location: "Turkey, Izmir",
-        employees: "101-1000",
-        workFormat: "Remote",
-        languages: "English/Turkish",
-        avgInterviewTime: "5 days",
-        description: " Kopek is a product-driven company building digital tools for modern teams. The visual style of this page follows the same clean pattern as your screenshot: light background, white cards, soft borders, rounded corners, restrained typography, and one clear blue call-to-action.\n" +
-            "The page is structured so the user instantly sees the company identity, rating, core facts, and detailed information without visual overload. It works well for platforms with reviews, employer branding, or public company profiles."
-    },
-
-];
-
-//read notes.json from file
-async function getNotesFromFile() {
-    try {
-        let notes = await fs.readFile(NOTES_FILE, 'utf-8');
-        if(notes.length > 0) {
-            return JSON.parse(notes);
-        } else {
-            return [];
-        }
-    }
-    catch (error) {
-        if (error.code === "ENOENT") return [];
-        throw error;
-    }
-}
-
-//read users from file
-async function getUsersFromFile() {
-    try{
-        let users = await fs.readFile(USERS_FILE, 'utf-8');
-        return users.length > 0 ? JSON.parse(users) : [];
-    }
-    catch (error) {
-        if (error.code === "ENOENT") return [];
-        throw error;
-    }
-}
-
-async function saveNoteToFile(file, array) {
-    await fs.writeFile(file, JSON.stringify(array));
-}
 
 function sendResponse(res, responseCode, message) {
     res.writeHead(responseCode, {'Content-Type' : 'application/json'})
@@ -261,470 +200,751 @@ const server = http.createServer(async(req, res) => {
     else if(req.method === 'GET' && req.url === '/components/common/countChars.js') {
         sendStaticFile(res, '/components/common/countChars.js', 'application/javascript')
     }
-    //getting companies for send form
+
+    //GETTING COMPANIES FOR SEND FORM
     if(req.method === "GET" && req.url.startsWith("/get-companies")) {
-        let allCompanies = Array.from(new Set(notes.map((item) => item.company))); //only unique
-        return sendResponse(res, 200, allCompanies);
+        try {
+            const result = await pool.query(
+                `SELECT name FROM companies
+            ORDER BY name`
+            );
+
+            const allCompanies = result.rows.map((company) => company.name);
+            return sendResponse(res, 200, allCompanies);
+        }
+        catch (error) {
+            console.error('Failed to load companies:', error);
+            return sendResponse(res, 500, {message: 'Failed to load companies',});
+        }
     }
 
     // GET ALL REVIEWS
-    if(req.method === 'GET' && req.url.startsWith('/get-reviews')) {
+        if(req.method === 'GET' && req.url.startsWith('/get-reviews')) {
+            const page = Math.max(parseInt(query.page) || 1, 1);
+            const limit = Math.max(parseInt(query.limit) || 10, 1);
+            const company = query.company;
+            const search = query.search?.trim();
+            const sorting = query.sort;
 
-        let page = parseInt(query.page) || 1;
-        let limit = parseInt(query.limit) || 10;
-        let company = query.company;
-        let sorting = query.sort;
-        let search = query.search?.toLowerCase();
-        console.log(search)
+            // values; conditions > where
+            const conditions = [];
+            const values = [];
 
-        //adding userName to reviews
-        let reviewsWithUsers = notes.map((review) => {
-            // id:"Anonymous" username:Anonymous
-            if(!review.userId) {
-                return {
-                    ...review,
-                    userId: "Anonymous",
-                    userName: "Anonymous"
-                }
+            if(company && company !== 'all') {
+                values.push(company);
+                conditions.push(`c.name ILIKE $${values.length}`);
             }
-            // id:361 username:Sasha ||  // id:361 username:Unknown
-            let user = users.find((user) => user.id === review.userId);
-            return {
-                ...review,
-                userName: user? user.name : "Unknown"
+
+            if(search) {
+                values.push(`%${search}%`);
+                const searchParameter = `$${values.length}`;
+
+                conditions.push(`(r.review ILIKE ${searchParameter} OR c.name ILIKE ${searchParameter} OR COALESCE(u.name, 'Anonymous') ILIKE ${searchParameter} )`);
             }
-        });
 
-        //adding filtering by company
-        if(company && company !== "all") {
-            reviewsWithUsers = notes.filter(note => note.company === company)
+            const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+            let orderBy = 'r.created_at DESC';
+
+            if(sorting === 'date_old_to_new') orderBy = 'r.created_at ASC';
+            else if(sorting === 'rating_low_to_high') orderBy = 'r.rating ASC';
+            else if(sorting === 'rating_high_to_low') orderBy = 'r.rating DESC';
+
+            try {
+                // 1 request get all reviews matching the query parameters
+                const countResult = await pool.query(
+                    `SELECT COUNT(*) AS total FROM reviews r
+             JOIN companies c ON c.id = r.company_id
+             LEFT JOIN users u ON u.id = r.user_id
+             ${where}`,
+                    values
+                );
+
+                const totalItems = Number(countResult.rows[0].total);
+                const totalPages = Math.ceil(totalItems / limit);
+                const offset = (page - 1) * limit;
+
+                const limitParameter = `$${values.length + 1}`;
+                const offsetParameter = `$${values.length + 2}`;
+
+                // 2nd reviews get all reviews on specific page matching the query parameters
+                const reviewsResult = await pool.query(
+                    `SELECT r.id, r.user_id AS "userId", c.name AS company, r.rating, r.review, r.created_at AS date, COALESCE(u.name, 'Anonymous') AS "userName" FROM reviews r
+             JOIN companies c ON c.id = r.company_id
+             LEFT JOIN users u ON u.id = r.user_id
+             ${where}
+             ORDER BY ${orderBy}
+             LIMIT ${limitParameter}
+             OFFSET ${offsetParameter}`,
+
+                    [...values, limit, offset]
+                );
+
+                return sendResponse(res, 200, {
+                    page,
+                    limit,
+                    items: reviewsResult.rows,
+                    totalItems,
+                    totalPages,
+                    filter: company || null,
+                });
+            }
+            catch (error) {
+                console.error('Failed to load reviews:', error);
+                return sendResponse(res, 500, {message: 'Failed to load reviews',});
+            }
         }
-
-        //adding search
-        if(search) {
-            reviewsWithUsers = reviewsWithUsers.filter((review) => {
-                return review.review?.toLowerCase().includes(search)
-                    || review.company?.toLowerCase().includes(search)
-                    || review.userName?.toLowerCase().includes(search);
-            })
-        }
-
-        //adding sorting
-        if(sorting === "date_new_to_old") {
-            reviewsWithUsers = [...reviewsWithUsers].sort((review1, review2) => new Date(review2.date) - new Date(review1.date));
-        }
-        else if(sorting === "date_old_to_new") {
-            reviewsWithUsers = [...reviewsWithUsers].sort((review1, review2) => new Date(review1.date) - new Date(review2.date));
-        }
-        else if(sorting === "rating_low_to_high") {
-            reviewsWithUsers = [...reviewsWithUsers].sort((review1, review2) => review1.rating - review2.rating);
-        }
-        else if(sorting === "rating_high_to_low") {
-            reviewsWithUsers = [...reviewsWithUsers].sort((review1, review2) => review2.rating - review1.rating);
-        }
-
-        //determine pagination start and end
-        let start = (page -1) * limit;
-        let end = start + limit;
-
-        let paginatedItems = reviewsWithUsers.slice(start, end);
-
-        //determine totalItems and totalPages
-        let totalItems = reviewsWithUsers.length;
-        let totalPages = Math.ceil(totalItems / limit);
-
-        return sendResponse(res, 200, {
-            page,
-            limit,
-            items: paginatedItems,
-            totalItems,
-            totalPages,
-            filter: company || null,
-        });
-    }
 
     //GET COMPANY ABOUT INFO
-    if(req.method === 'GET' && /^\/companies\/([\w\s-]|%20)+$/.test(pathname)){
-        let companySlug = decodeURIComponent(pathname.split('/')[2]).toLowerCase();
-        let companyData = companies.find((company) => {
-            return company.slug === companySlug;
-        })
+    if(req.method === 'GET' && /^\/companies\/([\w\s-]|%20)+$/.test(pathname)) {
+        const companySlug = decodeURIComponent(pathname.split('/')[2]).toLowerCase();
 
-        if(!companyData) return sendResponse(res, 404, {message: "Company not found"});
+        try {
+            const result = await pool.query(
+                `SELECT
+                slug,
+                name,
+                location,
+                employees,
+                work_format AS "workFormat",
+                languages,
+                avg_interview_time AS "avgInterviewTime",
+                description
+             FROM companies
+             WHERE slug = $1`,
+                [companySlug]
+            );
 
-        return sendResponse(res, 200, {
-            ...companyData,
-        })
+            if(result.rows.length === 0) {
+                return sendResponse(res, 404, {
+                    message: 'Company not found',
+                });
+            }
+            return sendResponse(res, 200, result.rows[0]);
+        } catch (error) {
+            console.error('Failed to load company:', error);
+            return sendResponse(res, 500, {
+                message: 'Failed to load company',
+            });
+        }
     }
 
     // GET COMPANY REVIEWS
+    // console.log(pathname);
+    // console.log("path 1", /^\/companies\/[\w\s]+\/reviews$/.test(pathname))
 
-    console.log(pathname);
-    console.log("path 1", /^\/companies\/[\w\s]+\/reviews$/.test(pathname))
+        // GET COMPANY REVIEWS
+        if(req.method === 'GET' && /^\/companies\/[\w\s]+\/reviews$/.test(pathname)) {
+            const company = pathname.split('/')[2];
+            const page = Math.max(parseInt(query.page) || 1, 1);
+            const limit = Math.max(parseInt(query.limit) || 3, 1);
+            const filter = parseInt(query.filter);
+            const sort = query.sort;
 
-    if(req.method === "GET" && /^\/companies\/[\w\s]+\/reviews$/.test(pathname)) {
-        // old way to getting pathname and query
-        let company= pathname.split('/')[2];
-        let page = parseInt(query.page) || 1;
-        let limit = parseInt(query.limit) || 3;
-        let filter = parseInt(query.filter);
-        let sort = query.sort;
+            const conditions = ['LOWER(c.name) = LOWER($1)',];
+            const values = [company,];
 
-        let reviewsByCompany = notes.filter((companyName) => {
-            return companyName.company.toLowerCase() === company.toLowerCase();
+            if(filter && !Number.isNaN(filter)) {
+                values.push(filter);
+                conditions.push(`r.rating = $${values.length}`);
+            }
+
+            const where = `WHERE ${conditions.join(' AND ')}`;
+
+            let orderBy = '';
+            if(sort === 'newest') orderBy = 'ORDER BY r.created_at DESC';
+            else if(sort === 'oldest') orderBy = 'ORDER BY r.created_at ASC';
+
+            try {
+                const countResult = await pool.query(
+                    `SELECT COUNT(*) AS total
+             FROM reviews r
+             JOIN companies c
+                 ON c.id = r.company_id
+             ${where}`,
+                    values
+                );
+
+                const reviewsTotalNumber = Number(countResult.rows[0].total);
+                const pagesTotalNumber = Math.ceil(reviewsTotalNumber / limit);
+                const offset = (page - 1) * limit;
+                const limitParameter = `$${values.length + 1}`;
+                const offsetParameter = `$${values.length + 2}`;
+
+                const reviewsResult = await pool.query(
+                    `SELECT
+                r.id,
+                r.user_id AS "userId",
+                c.name AS company,
+                r.rating,
+                r.review,
+                r.created_at AS date,
+                COALESCE(
+                    u.name,
+                    'Anonymous'
+                ) AS "userName"
+             FROM reviews r
+             JOIN companies c
+                 ON c.id = r.company_id
+             LEFT JOIN users u
+                 ON u.id = r.user_id
+             ${where}
+             ${orderBy}
+             LIMIT ${limitParameter}
+             OFFSET ${offsetParameter}`,
+                    [...values, limit, offset]
+                );
+
+                return sendResponse(res, 200, {
+                    company,
+                    page,
+                    limit,
+                    filter: filter || null,
+                    sort: sort || null,
+                    items: reviewsResult.rows,
+                    reviewsTotalNumber,
+                    pagesTotalNumber,
+                });
+            } catch (error) {
+                console.error('Failed to load company reviews:', error);
+                return sendResponse(res, 500, {
+                    message: 'Failed to load company reviews',
+                });
+            }
+        }
+    // console.log("Log 1")
+    // console.log(pathname);
+    // console.log("path2", /^\/companies\/[\w\s]+\/reviews\/stats/.test(pathname))
+
+    // GET COMPANY GRADES
+    if(req.method === 'GET' && /^\/companies\/[\w\s]+\/reviews\/stats$/.test(pathname)) {
+        // Из /companies/Kedi/reviews/stats получаем Kedi.
+        const company = pathname.split('/')[2];
+
+        try {
+            // ЗАПРОС №1 Группируем существующие отзывы по оценке.
+            // Если у компании нет оценки 4, PostgreSQL строку с rating = 4 не вернёт.
+            const ratingsResult = await pool.query(
+                `SELECT
+                r.rating,
+                COUNT(*)::integer AS quantity
+             FROM reviews r
+             JOIN companies c
+                 ON c.id = r.company_id
+             WHERE LOWER(c.name) = LOWER($1)
+             GROUP BY r.rating
+             ORDER BY r.rating DESC`,
+                [company]
+            );
+            // Для Kedi результат будет примерно таким:
+            // [
+            //     {rating: 5, quantity: 1},
+            //     {rating: 3, quantity: 1},
+            //     {rating: 2, quantity: 1},
+            //     {rating: 1, quantity: 2},
+            // ]
+            // Оценки 4 здесь нет, потому что таких отзывов нет.
+
+            // ЗАПРОС №2 Считаем общее количество отзывов и среднюю оценку компании.
+            const totalsResult = await pool.query(
+                `SELECT
+                COUNT(*)::integer AS total,
+                AVG(r.rating)::double precision AS average
+             FROM reviews r
+             JOIN companies c
+                 ON c.id = r.company_id
+             WHERE LOWER(c.name) = LOWER($1)`,
+                [company]
+            );
+            // totalsResult.rows содержит одну строку:
+            // [
+            //     {
+            //         total: 5,
+            //         average: 2.4
+            //     }
+            // ]
+
+            const total = totalsResult.rows[0].total;
+            const average = totalsResult.rows[0].average;
+
+            // Создаём Map для быстрого поиска количества отзывов по оценке. Получится примерно: 5 → 1 3 → 1 2 → 1 1 → 2
+            const quantitiesByRating = new Map(
+                ratingsResult.rows.map((row) => {
+                    return [row.rating, row.quantity,];
+                })
+            );
+
+            // Это полный список возможных оценок. Благодаря ему в ответ попадёт и отсутствующая оценка 4.
+            const allRatings = [5, 4, 3, 2, 1];
+            const ratings = allRatings.map((rating) => {
+                // Ищем количество отзывов с текущей оценкой. Если оценки нет в результате SQL, используем 0.
+                const quantity = quantitiesByRating.get(rating) ?? 0;
+                // Если отзывов нет вообще, процент равен 0. Иначе: количество этой оценки * 100 / все отзывы.
+                const percentage = total === 0 ? 0 : quantity * 100 / total;
+
+                return {
+                    rating,
+                    quantity,
+                    percentage,
+                };
+            });
+
+            // Если отзывов нет, AVG возвращает null. Иначе округляем среднюю оценку в JavaScript.
+            const avgRating = average === null
+                ? null
+                : Math.round(average);
+
+            return sendResponse(res, 200, {
+                avgRating,
+                ratings,
+            });
+        } catch (error) {
+            console.error('Failed to calculate company grades:', error);
+            return sendResponse(res, 500, {
+                message: 'Failed to calculate company grades',
+            });
+        }
+    }
+
+    // POST REVIEW
+    if(req.method === 'POST' && req.url === '/submit-review') {
+        // Получаем токен, если пользователь авторизован.
+        const token = req.headers.authorization?.split(' ')[1] ?? null;
+        // У анонимного пользователя userId будет null.
+        let userId = null;
+        if(token) {
+            try {
+                const decodedData = jwt.verify(token, SECRET);
+                userId = decodedData.userId;
+            } catch {
+                return sendResponse(res, 401, {
+                    message: 'Invalid token',
+                });
+            }
+        }
+        // Получаем тело запроса.
+        let body = '';
+
+        req.on('data', (chunk) => {
+            body += chunk;
         });
 
-        //adding userName to reviews
-        let reviewsByCompanyWithUsers = reviewsByCompany.map((review) => {
-            let user = users.find((user) => {
-                return user.id === review.userId;
-            })
-            return {
-               ...review,
-                userName: user? user.name : "Anonymous",
-            }
-        })
-        if(filter && !isNaN(filter) ) {
-            reviewsByCompanyWithUsers=reviewsByCompanyWithUsers.filter((review) => {
-                return Number(review.rating) === filter;
-            })
-        }
-
-        if(sort && sort!== "no_sort") {
-            if(sort === "newest") {
-                reviewsByCompanyWithUsers = [...reviewsByCompanyWithUsers].sort((review1, review2) => {
-                    return new Date(review2.date) - new Date(review1.date);
-                })
-            }
-            else if(sort === "oldest") {
-                reviewsByCompanyWithUsers = [...reviewsByCompanyWithUsers].sort((review1, review2) => {
-                    return new Date(review1.date) - new Date(review2.date);
-                })
-            }
-        }
-
-        // 1- determine pagination range
-        let paginationRangeStart = (page - 1) * limit;
-        let paginationRangeEnd = paginationRangeStart + limit;
-
-        // 2 -get reviews data according to pagination range
-        let reviewsByCompanyPerPage = reviewsByCompanyWithUsers.slice(paginationRangeStart, paginationRangeEnd);
-
-        // 3 - optional: determine total amount of reviews and, accordingly, number of pages
-        let reviewsTotalNumber = reviewsByCompanyWithUsers.length;
-        let pagesTotalNumber = Math.ceil(reviewsTotalNumber / limit);
-
-        return sendResponse(res, 200, {
-            company,
-            page,
-            limit,
-            filter: filter || null,
-            sort: sort || null,
-            items: reviewsByCompanyPerPage,
-            reviewsTotalNumber,
-            pagesTotalNumber
-        })
-    }
-
-
-    console.log("Log 1")
-    console.log(pathname);
-    console.log("path2", /^\/companies\/[\w\s]+\/reviews\/stats/.test(pathname))
-
-    //GET COMPANY GRADES
-
-    if(req.method === "GET" && /^\/companies\/[\w\s]+\/reviews\/stats/.test(pathname)) {
-        console.log("Log 2")
-
-        //finding company
-        let company = pathname.split('/')[2];
-        console.log("companyName:", company);
-
-        let reviewsByCompany = notes.filter((item) => {
-            return item.company.toLowerCase() === company.toLowerCase();
-        })
-        console.log(reviewsByCompany);
-
-        //finding avg rating
-        let avgRating = reviewsByCompany.reduce((total, item) => {
-            return total + Number(item.rating) ;
-        }, 0)/ reviewsByCompany.length;
-        console.log("avgRating:", avgRating);
-
-        // Find rating quantities
-        let ratings = [
-            {rating: 5, quantity: 0 },
-            {rating: 4, quantity: 0 },
-            {rating: 3, quantity: 0 },
-            {rating: 2, quantity: 0 },
-            {rating: 1, quantity: 0 },
-        ]
-
-        for(let item1 of [...reviewsByCompany]) {
-            for(let item2 of ratings)
-                if(Number(item1.rating) === Number(item2.rating)) {
-                item2.quantity += 1;
-            }
-        }
-        console.log(ratings);
-
-        //PART 2 find percentage
-        for(let item of ratings) {
-            let percent = item.quantity / reviewsByCompany.length * 100;
-            item.percentage = percent;
-        }
-
-        //PART 3 sort by rating
-        ratings.sort((item1, item2) => {
-            return item2.rating - item1.rating; // 5 > 1
-        })
-        console.log(ratings);
-
-        return sendResponse(res, 200, {
-            avgRating: Math.round(avgRating),
-            ratings,
-        })
-    }
-
-    // posting data
-
-    if(req.method === "POST" && req.url === '/submit-review') {
-        //get token if available
-        let token = req.headers['authorization']?.split(" ")[1] ?? null;
-        let userId = null;
-
-        if(token) {
-            try{
-                let decodedData = jwt.verify(token, SECRET);
-                userId = decodedData.userId;
-            }
-            catch {
-                return sendResponse(res, 401, {message: "Invalid token"});
-            }
-        }
-        let user = users.find((user) => user.id === userId);
-        let userName = user?.name ?? "Anonymous";
-
-        console.log({ token, userId, users });
-
-        //processing body
-        let body = '';
-        req.on('data', (chunk) => (body += chunk));
         req.on('end', async () => {
+            let parsedJson;
+            // Проверяем, что клиент прислал правильный JSON.
             try {
-                let parsedJson = JSON.parse(body);
-                let note = {id: uuidv4(), userId, company: parsedJson.company, rating: parsedJson.rating, review: parsedJson.review, date: parsedJson.date};
+                parsedJson = JSON.parse(body);
+            } catch {
+                return sendResponse(res, 400, {
+                    message: 'The received JSON is invalid',
+                });
+            }
+            // Данные нового отзыва.
+            const company = typeof parsedJson.company === 'string' ? parsedJson.company.trim() : '';
+            const rating = Number(parsedJson.rating);
+            const review = typeof parsedJson.review === 'string' ? parsedJson.review.trim() : '';
 
-                //update notes.json array - temporary storage
-                notes.push(note);
+            if(!company) return sendResponse(res, 400, { message: 'Company is required',});
+            if(!Number.isInteger(rating) || rating < 1 || rating > 5) {
+                return sendResponse(res, 400, {
+                    message: 'Rating must be an integer from 1 to 5',
+                });
+            }
+            if(!review) return sendResponse(res, 400, {message: 'Review is required',});
 
-                //updates file - constant storage
-                await saveNoteToFile(NOTES_FILE, notes);
+            try {
+                // В reviews хранится не название компании, а её ID. Поэтому сначала находим компанию по названию.
+                const companyResult = await pool.query(
+                    `SELECT id
+                     FROM companies
+                     WHERE LOWER(name) = LOWER($1)`,
+                    [company]
+                );
+                // Если такой компании нет.
+                if(companyResult.rows.length === 0) {
+                    return sendResponse(res, 404, {
+                        message: 'Company not found',
+                    });
+                }
+                // Получаем ID найденной компании.
+                const companyId = companyResult.rows[0].id;
+                // Создаём ID нового отзыва.
+                const reviewId = uuidv4();
 
-                //respond the client
+                // Добавляем отзыв в PostgreSQL. created_at не передаём: PostgreSQL сам поставит текущую дату.
+                const reviewResult = await pool.query(
+                    `INSERT INTO reviews (
+                        id,
+                        user_id,
+                        company_id,
+                        rating,
+                        review
+                     )
+                     VALUES ($1, $2, $3, $4, $5)
+                     RETURNING
+                        id,
+                        user_id AS "userId",
+                        created_at AS date`,
+                    [reviewId, userId, companyId, rating, review,]
+                );
+
+                // По умолчанию отзыв анонимный.
+                let userName = 'Anonymous';
+                // Если пользователь авторизован, получаем его имя из PostgreSQL.
+                if(userId) {
+                    const userResult = await pool.query(
+                        `SELECT name
+                         FROM users
+                         WHERE id = $1`,
+                        [userId]
+                    );
+                    userName = userResult.rows[0]?.name ?? 'Anonymous';
+                }
+                // Данные, которые вернул INSERT.
+                const addedReview = reviewResult.rows[0];
+
                 return sendResponse(res, 201, {
                     success: true,
-                    message:"Your review has been added",
-                    id: note.id,
-                    userId,
+                    message: 'Your review has been added',
+                    id: addedReview.id,
+                    userId: addedReview.userId,
                     userName,
-                    }
-                );
+                    date: addedReview.date,
+                });
+            } catch(error) {
+                console.error('Failed to add review:', error);
+                return sendResponse(res, 500, {
+                    message: 'Failed to add review',
+                });
             }
-            catch {
-                return sendResponse(res, 404, "The received JSON is invalid")
-            }
-        })
+        });
+        return;
     }
 
-    // updating data
+    // UPDATE REVIEW
+    if(req.method === 'PUT' && req.url.startsWith('/update-review/')) {
+        const id = pathname.split('/')[2];
+        let body = '';
 
-    if(req.method === "PUT" && req.url.startsWith('/update-review/')) {
-        let id = pathname.split('/')[2]; //old way to getting pathname and query
+        req.on('data', (chunk) => {
+            body += chunk;
+        });
 
-        let noteIndex = notes.findIndex(note => note.id === id);
-        if(noteIndex === -1) {
-            return sendResponse(res, 404, "Such note doesn't exist")
-        }
-        let body = "";
-        req.on('data', chunk => body += chunk);
-        req.on('end', async() => {
+        req.on('end', async () => {
+            let parsedJson;
             try {
-                let parsedJson = JSON.parse(body);
-
-                // validate company
-                let company = parsedJson.company;
-                if(typeof company === 'string' && company.length > 3 && company.length < 20) {
-                    notes[noteIndex].company = company;
-                }
-
-                //validate rating typeof number is not nan infinity range tseloe
-                let rating = Number(parsedJson.rating);
-                if(typeof rating === 'number' && !Number.isNaN(rating) && Number.isFinite(rating) && rating > 0 && rating < 10) {
-                    notes[noteIndex].rating = rating;
-                }
-
-                //validate review
-                let review = parsedJson.review;
-                if(typeof review === 'string' && review.length > 3 && review.length < 1000) {
-                    notes[noteIndex].review = review;
-                }
-
-                //updates file - constant storage
-                await saveNoteToFile(NOTES_FILE, notes);
-
-                //respond to client
-                return sendResponse(res, 201, notes[noteIndex])
-
+                parsedJson = JSON.parse(body);
+            } catch {
+                return sendResponse(res, 400, {
+                    message: 'The received JSON is invalid',
+                });
             }
-            catch(error) {
-                console.log(error)
-                return sendResponse(res, 400, {error: "The json is invalid"})
+
+            const company = typeof parsedJson.company === 'string' ? parsedJson.company.trim() : '';
+            const rating = Number(parsedJson.rating);
+            const review = typeof parsedJson.review === 'string' ? parsedJson.review.trim() : '';
+
+            if(!company) return sendResponse(res, 400, { message: 'Company is required',});
+
+            if(!Number.isInteger(rating) || rating < 1 || rating > 5) {
+                return sendResponse(res, 400, {
+                    message: 'Rating must be an integer from 1 to 5',
+                });
             }
-        })
+
+            if(!review) return sendResponse(res, 400, { message: 'Review is required',});
+
+            try {
+                // Находим ID компании.
+                const companyResult = await pool.query(
+                    `SELECT id
+                     FROM companies
+                     WHERE LOWER(name) = LOWER($1)`,
+                    [company]
+                );
+                if(companyResult.rows.length === 0) {
+                    return sendResponse(res, 404, {
+                        message: 'Company not found',
+                    });
+                }
+                const companyId = companyResult.rows[0].id;
+
+                // Обновляем отзыв.
+                const updateResult = await pool.query(
+                    `UPDATE reviews
+                     SET
+                        company_id = $1,
+                        rating = $2,
+                        review = $3
+                     WHERE id = $4
+                     RETURNING
+                        id,
+                        user_id AS "userId",
+                        rating,
+                        review,
+                        created_at AS date`,
+                    [companyId, rating, review, id,]
+                );
+
+                if(updateResult.rows.length === 0) {
+                    return sendResponse(res, 404, {
+                        message: 'Review not found',
+                    });
+                }
+                const updatedReview = updateResult.rows[0];
+
+                return sendResponse(res, 200, {
+                    ...updatedReview,
+                    company,
+                });
+            } catch(error) {
+                console.error('Failed to update review:', error);
+                return sendResponse(res, 500, {
+                    message: 'Failed to update review',
+                });
+            }
+        });
+        return;
     }
 
-    // deleting data
+    // DELETE REVIEW
+    if(req.method === 'DELETE' && req.url.startsWith('/delete-review/')) {
+        // Из адреса /delete-review/uuid получаем ID отзыва.
+        const id = pathname.split('/')[2];
+        
+        try {
+            // Удаляем отзыв из PostgreSQL. RETURNING id возвращает ID удалённого отзыва.Если отзыв не найден, rows будет пустым массивом.
+            const deleteResult = await pool.query(
+                `DELETE FROM reviews
+                 WHERE id = $1
+                 RETURNING id`,
+                [id]
+            );
 
-    if(req.method === "DELETE" && req.url.startsWith('/delete-review')) {
-        let id = pathname.split('/')[2]; //old way to getting pathname and query
+            if(deleteResult.rows.length === 0) {
+                return sendResponse(res, 404, {
+                    message: 'Review not found',
+                });
+            }
+            const deletedReview = deleteResult.rows[0];
 
-        let noteIndex = notes.findIndex(note => note.id === id);
-        if(noteIndex === -1) {
-            return sendResponse(res, 404, {error: "Such note doesn't exist"})
+            return sendResponse(res, 200, {
+                success: true,
+                message: 'Review deleted',
+                id: deletedReview.id,
+            });
+        } catch(error) {
+            console.error('Failed to delete review:', error);
+            return sendResponse(res, 500, {
+                message: 'Failed to delete review',
+            });
         }
-        let deletedItem = notes.splice(noteIndex, 1);
-
-        (async () => {
-            await saveNoteToFile(NOTES_FILE, notes);
-        })();
-
-        return sendResponse(res, 201, deletedItem)
     }
 
     // SIGN IN ENDPOINT
-    if(req.method === "POST" && req.url.startsWith('/sign-in')) {
-        let body = "";
-        req.on('data', (chunk) => body+= chunk);
-        req.on('end', async() => {
-            try{
-                // checking if json is valid
-                let parsedJsonBody;
-                try {
-                    parsedJsonBody = JSON.parse(body||"{}");
+    if(req.method === 'POST' && req.url.startsWith('/sign-in')) {
+        let body = '';
+
+        req.on('data', (chunk) => { body += chunk;});
+
+        req.on('end', async () => {
+            let parsedJsonBody;
+            // Проверяем полученный JSON.
+            try {
+                parsedJsonBody = JSON.parse(body || '{}');
+            } catch {
+                return sendResponse(res, 400, {
+                    message: 'Invalid json',
+                });
+            }
+            const {email, password} = parsedJsonBody;
+            // Проверяем наличие email и password.
+            if(!email || !password) {
+                return sendResponse(res, 401, {
+                    message: 'Invalid email or password',
+                });
+            }
+            // Проверяем типы данных.
+            if(typeof email !== 'string' || typeof password !== 'string') {
+                return sendResponse(res, 401, {
+                    message: 'Invalid email or password',
+                });
+            }
+
+            try {
+                // Ищем пользователя по email в PostgreSQL.
+                const userResult = await pool.query(
+                    `SELECT
+                        id,
+                        name,
+                        email,
+                        password_hash AS "passwordHash"
+                     FROM users
+                     WHERE LOWER(email) = LOWER($1)
+                     LIMIT 1`,
+                    [email.trim()]
+                );
+
+                // Если пользователя с таким email нет.
+                if(userResult.rows.length === 0) {
+                    return sendResponse(res, 401, {
+                        message: 'Invalid email or password',
+                    });
                 }
-                catch {
-                    return sendResponse(res, 400, {message: "Invalid json"})
+
+                const user = userResult.rows[0];
+                // Сравниваем пароль из формы с хешем пароля из PostgreSQL.
+                const isMatch = await bcrypt.compare( password, user.passwordHash);
+                if(!isMatch) {
+                    return sendResponse(res, 401, {
+                        message: 'Invalid email or password',
+                    });
                 }
 
-                // getting data from frontend
-                let {email, password} = parsedJsonBody;
+                // Создаём токен.
+                const token = jwt.sign({ userId: user.id, email: user.email,}, SECRET, { expiresIn: '1h',});
 
-                // checking email and password aren't falsy
-                if(!email || !password) return sendResponse(res, 401, {message: "Invalid email or password(falsy)"})
-                //checking email and password data types are strings
-                if(typeof email !== "string" || typeof password !== "string") return sendResponse(res, 401, {message: "Invalid email or password(not strings"})
-
-                //checking if a user exists
-                let user = users.find(user => user.email === email);
-                if(!user) return sendResponse(res, 401, {message: "Invalid email or password(user doesn't exist)"});
-                //comparing password from payload and the one saved on the server
-                let isMatch = await bcrypt.compare(password, user.password);
-                if(!isMatch) return sendResponse(res, 401, {message: "Invalid email or password(password is wrong)"});
-                // generating token
-                let token = jwt.sign(
-                    {userId: user.id, email: user.email},
-                    SECRET,
-                    {expiresIn: '1h'});
-                //sending response to the server
+                // Отправляем ответ.
                 return sendResponse(res, 200, {
-                    message: "User signed in successfully",
+                    message: 'User signed in successfully',
                     token,
                     user: {
                         id: user.id,
                         name: user.name,
                         email: user.email,
-                    }
-                })
+                    },
+                });
+            } catch(error) {
+                console.error('Failed to sign in:', error);
+                return sendResponse(res, 500, {
+                    message: 'Server error',
+                });
             }
-            catch {
-                return sendResponse(res, 500, {message: "Server error"});
-            }
-        })
-        return ;
+        });
+        return;
     }
 
     // SIGN UP ENDPOINT
-    if(req.method === "POST" && req.url.startsWith('/sign-up')) {
-        let body = "";
-        req.on('data', (chunk) => body+= chunk);
-        req.on('end', async() => {
-            try{
-                // checking if json is valid
-                let parsedJsonBody;
-                try{
-                    parsedJsonBody = JSON.parse(body||"{}");
+    if(req.method === 'POST' && req.url.startsWith('/sign-up')) {
+        let body = '';
+
+        req.on('data', (chunk) => {
+            body += chunk;
+        });
+
+        req.on('end', async () => {
+            let parsedJsonBody;
+            // Проверяем JSON.
+            try {
+                parsedJsonBody = JSON.parse(body || '{}');
+            } catch {
+                return sendResponse(res, 400, {
+                    message: 'Invalid json',
+                });
+            }
+
+            let {name, email, password, confirmPassword,} = parsedJsonBody;
+
+            // Проверяем обязательные поля.
+            if(!name || !email || !password || !confirmPassword) {
+                return sendResponse(res, 400, {
+                    message: 'All fields required',
+                });
+            }
+            // Проверяем типы данных.
+            if(typeof name !== 'string' || typeof email !== 'string' || typeof password !== 'string' || typeof confirmPassword !== 'string') {
+                return sendResponse(res, 400, {
+                    message: 'Invalid values',
+                });
+            }
+
+            // Удаляем пробелы.
+            name = name.trim();
+            email = email.trim().toLowerCase();
+
+            if(!name) {
+                return sendResponse(res, 400, {
+                    message: 'Invalid name',
+                });
+            }
+            if(email.length === 0 || email.length > 50) {
+                return sendResponse(res, 400, {
+                    message: 'Invalid email',
+                });
+            }
+            if(password.length < 3 || password.length > 10) {
+                return sendResponse(res, 400, {
+                    message: 'Password length should be from 3 to 10 characters',
+                });
+            }
+            if(password !== confirmPassword) {
+                return sendResponse(res, 400, {
+                    message: "Passwords don't match",
+                });
+            }
+
+            try {
+                // Проверяем, существует ли пользователь.
+                const existingUserResult = await pool.query(
+                    `SELECT id FROM users
+                     WHERE LOWER(email) = LOWER($1)
+                     LIMIT 1`,
+                    [email]
+                );
+
+                if(existingUserResult.rows.length > 0) {
+                    return sendResponse(res, 409, {message: 'User already exists',});
                 }
-                catch {
-                   return sendResponse(res, 400, {message: "Invalid json"})
-                }
 
-                // getting email and password from the frontend payload
-                let {name, email, password, confirmPassword} = parsedJsonBody;
+                // Хешируем пароль.
+                const passwordHash = await bcrypt.hash(
+                    password,
+                    10
+                );
 
-                //validation block
+                // Создаём ID пользователя.
+                const userId = uuidv4();
 
-                //required fields - checking the payload isn't empty, values aren't falsy
-                if(!name || !email || !password || !confirmPassword) return sendResponse(res, 400, {message: "All fields required"});
+                // Добавляем пользователя в PostgreSQL. created_at база заполнит самостоятельно.
+                const newUserResult = await pool.query(
+                    `INSERT INTO users (
+                        id,
+                        name,
+                        email,
+                        password_hash
+                     )
+                     VALUES ($1, $2, $3, $4)
 
-                //checking the values are strings
-                if(typeof name!=="string" || typeof email!=='string' || typeof password!=='string' || typeof confirmPassword!=='string') {
-                    return sendResponse(res, 400, {message:"Invalid values(not strings"})
-                }
+                     RETURNING
+                        id,
+                        name,
+                        email`,
+                    [userId, name, email, passwordHash,]
+                );
 
-                //checking name is ok
-                name = name.trim();
+                const newUser = newUserResult.rows[0];
 
-                //checking if the user email already exists
-                email = String(email).trim().toLowerCase();
-                let userExists = users.find(user => user.email.toLowerCase() === email);
-                if(userExists) return sendResponse(res, 409, {message: "User already exists"});
-                if(email.length === 0 || email.length > 50) return sendResponse(res, 400, {message: "Invalid email(should be 0-50 characters"});
+                // Создаём токен для нового пользователя.
+                const token = jwt.sign({ userId: newUser.id, email: newUser.email,}, SECRET, { expiresIn: '1h',});
 
-                // checking password length
-                if(password.length < 3 || password.length > 10) return sendResponse(res, 400, {message: "Password length should be more than 3 and less than 10 letters"});
-                // comparing password and confirmPassword values match
-                if(password !== confirmPassword) return sendResponse(res, 400, {message: "Passwords don't match"});
-
-                //creating new user
-                let passwordHash = await bcrypt.hash(password, 10);
-                let newUser = {id: uuidv4(), name: name, email: email, password: passwordHash, createdAt:new Date().toISOString()};
-
-                //adding user to the array
-                users.push(newUser);
-                // update users storage file
-                await saveNoteToFile(USERS_FILE, users);
-                // generating token
-                let token = jwt.sign(
-                    {userId: newUser.id, email: newUser.email},
-                    SECRET,
-                    {expiresIn: '1h'});
-                //sending response to the server
+                // Отправляем ответ
                 return sendResponse(res, 200, {
-                    message: "User registered successfully",
+                    message: 'User registered successfully',
                     token,
                     user: {
                         id: newUser.id,
                         name: newUser.name,
                         email: newUser.email,
-                    }
-                })
+                    },
+                });
+            } catch(error) {
+                console.error('Failed to sign up:', error);
+                return sendResponse(res, 500, {
+                    message: 'Server error',
+                });
             }
-            catch {
-                return sendResponse(res, 500, {message: "Server error"});
-            }
-        })
-
+        });
+        return;
     }
 
     // 1. Sign-up → создаёт юзера с id: "abc-123"
@@ -734,249 +954,299 @@ const server = http.createServer(async(req, res) => {
     // 5. Сервер → расшифровывает токен → достаёт userId: "abc-123"
     // 6. Ищет юзера по этому id
 
+    // UPDATE PERSONAL PROFILE
+    if(req.method === 'PATCH' && req.url === '/profile') {
+        // Получаем токен.
+        const token = req.headers.authorization?.split(' ')[1];
+        if(!token) return sendResponse(res, 401, {message: 'Unauthorized',});
 
-    // Регистрация:
-    //     сервер создаёт юзера → кладёт userId в токен → отдаёт токен фронтенду
-    //
-    // Следующий запрос:
-    //     фронтенд → отправляет токен в заголовке
-    // сервер   → достаёт токен из заголовка
-    // сервер   → расшифровывает → получает userId
-    // сервер   → находит юзера по userId → делает что нужно
-
-    //PERSONAL PROFILE ENDPOINT
-    if(req.method === "PATCH" && req.url === '/profile') {
-        // check if we were sent authorization at all and then check if we were sent a token
-        let token = req.headers['authorization']?.split(" ")[1];
-        if(!token) return sendResponse(res,401, {message: "Unauthorized"});
-
-        //getting data from token
+        // Получаем ID пользователя из токена.
         let decodedData;
-        try{
+        try {
             decodedData = jwt.verify(token, SECRET);
-        }
-        catch {
-            return sendResponse(res, 401, {message: "Invalid token"})
+        } catch {
+            return sendResponse(res, 401, {message: 'Invalid token',});
         }
 
-        //processing body
-        let body = "";
-        req.on('data', (chunk) => body+= chunk);
+        let body = '';
+        req.on('data', (chunk) => {body += chunk;});
+
         req.on('end', async () => {
+            let parsedJson;
             try {
-                let parsedJson;
-                try{
-                    parsedJson = JSON.parse(body || "{}");
-                }
-                catch {
-                    return sendResponse(res, 400, {message: "Invalid json"});
-                }
-                let {name, title, email, company, city, bio} = parsedJson;
+                parsedJson = JSON.parse(body || '{}');
+            } catch {
+                return sendResponse(res, 400, {message: 'Invalid json',});
+            }
 
-                //finding the user
-                let userIndex = users.findIndex((user) => user.id === decodedData.userId);
-                if(userIndex === -1) return sendResponse(res, 400, {message: "User not found"});
+            const {name, title, email, company, city, bio,} = parsedJson;
 
-                //TODO validation if wanted
+            // Если поле не передано, записываем null. В SQL COALESCE оставит старое значение, когда получает null.
+            const nameValue = name === undefined ? null : String(name).trim();
+            const titleValue = title === undefined ? null : String(title).trim();
+            const emailValue = email === undefined ? null : String(email).trim();
+            const companyValue = company === undefined ? null : String(company).trim();
+            const cityValue = city === undefined ? null : String(city).trim();
+            const bioValue = bio === undefined ? null : String(bio).trim();
 
-                //updating data if passed
-                if(name !== undefined) users[userIndex].name = String(name.trim());
-                if(title !== undefined) users[userIndex].title = String(title.trim());
-                if(email !== undefined) users[userIndex].email = String(email.trim());
-                if(company !== undefined) users[userIndex].company = String(company.trim());
-                if(city !== undefined) users[userIndex].city = String(city.trim());
-                if(bio !== undefined) users[userIndex].bio = String(bio.trim());
+            try {
+                const updateResult = await pool.query(
+                    `UPDATE users
+                     SET name = COALESCE($1, name), title = COALESCE($2, title),email = COALESCE($3, email),company = COALESCE($4, company),city = COALESCE($5, city), bio = COALESCE($6, bio)
+                     WHERE id = $7
 
-                //save to file system
-                await saveNoteToFile(USERS_FILE, users);
+                     RETURNING id, name, title, email, company, city, bio`,
 
-                console.log(users[userIndex])
+                    [nameValue, titleValue, emailValue, companyValue, cityValue, bioValue, decodedData.userId,]
+                );
 
+                if(updateResult.rows.length === 0) return sendResponse(res, 404, {message: 'User not found',});
+
+                const updatedUser = updateResult.rows[0];
                 return sendResponse(res, 200, {
-                    message: "Profile updated",
-                    user: {
-                        id: users[userIndex].id,
-                        name:  users[userIndex].name,
-                        title: users[userIndex].title,
-                        city:  users[userIndex].city,
-                        company:  users[userIndex].company,
-                        bio:  users[userIndex].bio,
-                    }
-                })
+                    message: 'Profile updated',
+                    user: updatedUser,
+                });
             }
-            catch {
-                return sendResponse(res, 500, {message: "Server error"})
-            }
-        })
-    }
-    //USER GETS HIS OWN DATA
-    if(req.method === "GET" && req.url === '/profile') {
-        let token = req.headers['authorization']?.split(" ")[1];
-        if(!token) return sendResponse(res, 401, {message: "Unauthorized"});
 
-        // getting data(for id) from token
+            catch(error) {
+                // PostgreSQL возвращает код 23505, если такой email уже занят.
+                if(error.code === '23505') return sendResponse(res, 409, { message: 'Email already exists',});
+                console.error('Failed to update profile:', error);
+                return sendResponse(res, 500, { message: 'Server error',});
+            }
+        });
+        return;
+    }
+    
+    // GET OWN PROFILE
+    if(req.method === 'GET' && req.url === '/profile') {
+        // Получаем токен.
+        const token = req.headers.authorization?.split(' ')[1];
+        if(!token) return sendResponse(res, 401, {message: 'Unauthorized',});
+
+        // Получаем ID пользователя из токена.
         let tokenData;
-        try{
+        try {
             tokenData = jwt.verify(token, SECRET);
-        }
-        catch {
-            return sendResponse(res, 401, {message: "Invalid token"});
+        } catch {
+            return sendResponse(res, 401, {message: 'Invalid token',});
         }
 
-        //finding user using id from token
-        let userIndex = users.findIndex((user) => user.id === tokenData.userId);
-        if(userIndex === -1) return sendResponse(res, 400, {message: "User not found"});
+        try {
+            // Получаем пользователя из PostgreSQL.
+            const userResult = await pool.query(
+                `SELECT id, name, title, email, city, company, bio, avatar_url AS "avatarUrl" FROM users
+                 WHERE id = $1`,
 
-        return sendResponse(res, 200, {
-            user: {
-                id: users[userIndex].id,
-                name:  users[userIndex].name,
-                title: users[userIndex].title,
-                email: users[userIndex].email,
-                city:  users[userIndex].city,
-                company:  users[userIndex].company,
-                bio:  users[userIndex].bio,
-                avatarUrl: users[userIndex].avatarUrl ?? null,
-            }
-        })
+                [tokenData.userId]
+            );
+
+            // Пользователь из токена отсутствует в базе.
+            if(userResult.rows.length === 0) return sendResponse(res, 400, {message: 'User not found',});
+
+            const user = userResult.rows[0];
+            return sendResponse(res, 200, {user,});
+        }
+        catch(error) {
+            console.error('Failed to load profile:', error);
+            return sendResponse(res, 500, { message: 'Server error',});
+        }
     }
 
-    //SOMEONE WANTS TO GET USER PROFILE
-    if(req.method === "GET" && req.url.startsWith('/users/')) {
-        // check if userId was sent in url
-        let userId = pathname.split('/')[2];
+    // GET PUBLIC USER PROFILE
+    if(req.method === 'GET' && req.url.startsWith('/users/')) {
+        // Из /users/uuid получаем ID пользователя.
+        const userId = pathname.split('/')[2];
 
-        if(!userId) return sendResponse(res, 400, {message: "No user id provided"});
+        if(!userId) {return sendResponse(res, 400, {message: 'No user id provided',});}
 
-        //finding user
-        let userIndex = users.findIndex((user) => user.id === userId);
-        if(userIndex === -1) return sendResponse(res, 404, {message: "User not found"});
+        try {
+            // Получаем только публичные данные пользователя.
+            const userResult = await pool.query(
+                `SELECT id, name, city, company, bio, avatar_url AS "avatarUrl" FROM users
+                 WHERE id = $1`,
 
-        return sendResponse(res, 200, {
-            user: {
-                id: users[userIndex].id,
-                name:  users[userIndex].name,
-                city:  users[userIndex].city,
-                company:  users[userIndex].company,
-                bio:  users[userIndex].bio,
-                avatarUrl: users[userIndex].avatarUrl ?? null,
-            }
-        })
+                [userId]
+            );
+
+            if(userResult.rows.length === 0) return sendResponse(res, 404, {message: 'User not found',});
+            const user = userResult.rows[0];
+            return sendResponse(res, 200, {
+                user,
+            });
+        }
+        catch(error) {
+            console.error('Failed to load public profile:', error);
+            return sendResponse(res, 500, {message: 'Server error',});
+        }
     }
 
-    if(req.method === "GET" && req.url ==='/profile/reviews') {
-        //check if token was sent at all
-        let token = req.headers['authorization']?.split(" ")[1];
-        if(!token) return sendResponse(res, 401, {message: "Unauthorized"});
-        //check if token is real
+    // GET OWN REVIEWS
+    if(req.method === 'GET' && req.url === '/profile/reviews') {
+        // Получаем токен.
+        const token =
+            req.headers.authorization?.split(' ')[1];
+        if(!token) return sendResponse(res, 401, {message: 'Unauthorized',});
+
+        // Получаем ID пользователя из токена.
         let tokenData;
-        try{
+        try {
             tokenData = jwt.verify(token, SECRET);
+        } catch {
+            return sendResponse(res, 401, {message: 'Invalid token',});
         }
-        catch {
-            return sendResponse(res, 401, {message: "Invalid token"})
+
+        try {
+            // Проверяем, существует ли пользователь.
+            const userResult = await pool.query(
+                `SELECT id FROM users
+                 WHERE id = $1`,
+
+                [tokenData.userId]
+            );
+
+            if(userResult.rows.length === 0) return sendResponse(res, 400, { message: 'User not found',});
+
+            // Получаем отзывы пользователя.
+            const reviewsResult = await pool.query(
+                `SELECT r.id, r.user_id AS "userId", c.name AS company, r.rating, r.review, r.created_at AS date
+                 FROM reviews r
+
+                 JOIN companies c
+                    ON c.id = r.company_id
+
+                 WHERE r.user_id = $1`,
+
+                [tokenData.userId]
+            );
+
+            return sendResponse(res, 200, {
+                userId: tokenData.userId,
+                reviews: reviewsResult.rows,
+            });
+        } catch(error) {
+            console.error('Failed to load user reviews:', error);
+            return sendResponse(res, 500, {message: 'Server error',});
         }
-
-        //check if user exists
-        let user = users.find((user) => user.id === tokenData.userId);
-        if(!user) sendResponse(res,400, {message: "User not found"});
-        //find users reviews
-        let userReviews = notes.filter((review) => {
-            return review.userId === user.id;
-        })
-
-        console.log(userReviews);
-
-        return sendResponse(res, 200, {
-            userId: tokenData.userId,
-            reviews: userReviews,
-        })
     }
 
-    if(req.method === "PUT" && req.url === '/profile/avatar') {
-        //token
-        let token = req.headers.authorization.split(' ')[1];
-        if(!token) {
-            return sendResponse(res, 401, {message: "Unauthorized"});
-        }
-        //token data
+    // UPDATE PROFILE AVATAR
+    if(req.method === 'PUT' && req.url === '/profile/avatar') {
+        // Получаем токен.
+        const token =
+            req.headers.authorization?.split(' ')[1];
+        if(!token) return sendResponse(res, 401, {message: 'Unauthorized',});
+
+        // Получаем ID пользователя из токена.
         let decodedData;
-        try{
+        try {
             decodedData = jwt.verify(token, SECRET);
+        } catch {
+            return sendResponse(res, 401, {
+                message: 'Invalid token',
+            });
         }
-        catch {
-            return sendResponse(res, 401, {message: "Invalid token"})
-        }
-        //finding user
-        let userIndex = users.findIndex((user) => user.id === decodedData.userId);
-        if(userIndex=== -1) return sendResponse(res, 404, {message: "User not found"});
 
-        //busboy starts
-        let parser = busboy({
+        try {
+            // Проверяем, существует ли пользователь.
+            const userResult = await pool.query(
+                `SELECT id FROM users
+                 WHERE id = $1`,
+
+                [decodedData.userId]
+            );
+
+            if(userResult.rows.length === 0) return sendResponse(res, 404, {message: 'User not found',});
+        }
+        catch(error) {
+            console.error('Failed to find avatar owner:', error);
+            return sendResponse(res, 500, {message: 'Server error',});
+        }
+
+        // Создаём обработчик multipart/form-data.
+        const parser = busboy({
             headers: req.headers,
             limits: {
                 files: 1,
-                maxFilesSize: 5 * 1024 * 1024
-            }
-        })
+                fileSize: 5 * 1024 * 1024,
+            },
+        });
 
         let avatarBuffer = null;
         let avatarMimeType = null;
         let avatarTooLarge = false;
 
-        //while receiving file
+        // Получаем файл из FormData.
         parser.on('file', (fieldName, fileStream, fileInfo) => {
-            if(fieldName !== 'avatar') {
-                fileStream.resume();
-                return;
+                if(fieldName !== 'avatar') {
+                    fileStream.resume();
+                    return;
+                }
+
+                avatarMimeType = fileInfo.mimeType;
+
+                const chunks = [];
+
+                fileStream.on('data', (chunk) => chunks.push(chunk));
+                fileStream.on('limit', () => avatarTooLarge = true);
+                fileStream.on('end', () => avatarBuffer = Buffer.concat(chunks));
+            }
+        );
+
+        // Выполняется после получения файла.
+        parser.on('close', async () => {
+            if(avatarTooLarge) {
+                return sendResponse(res, 400, {message: 'The image must be smaller than 5mb',});
             }
 
-            avatarMimeType = fileInfo.mimeType;
+            if(!avatarBuffer) {
+                return sendResponse(res, 400, {message: 'Avatar file not provided',});
+            }
 
-            let chunks = [];
-
-            fileStream.on('data', (chunk) => {
-                chunks.push(chunk);
-            })
-            fileStream.on('limit', () => {
-                avatarTooLarge = true;
-            })
-            fileStream.on('end', () => {
-                avatarBuffer = Buffer.concat(chunks);
-            })
-        })
-        //after stopped file receiving
-        parser.on('close', async () => {
-            if(avatarTooLarge) return sendResponse(res, 400, {message: "The image must be smaller than 5mb"});
-            if(!avatarBuffer) return sendResponse(res, 400, {message: "Avatar file not provided"});
             const extensions = {
                 'image/jpeg': '.jpg',
                 'image/png': '.png',
-                'image/webp': '.webp'
+                'image/webp': '.webp',
+            };
+
+            const extension = extensions[avatarMimeType];
+            if(!extension) {
+                return sendResponse(res, 400, {message: 'Unsupported img type',});
             }
-            let extension = extensions[avatarMimeType];
-            if(!extension) return sendResponse(res, 400, {message: 'Unsupported img type'});
-            //preparing to save the file
-            try{
-                await fs.mkdir(AVATARS_DIR, {recursive: true});
-                let fileName = `${decodedData.userId}${extension}`; //only part of the path
-                let filePath = path.join(AVATARS_DIR, fileName); //full path
+
+            try {
+                // Создаём папку, если её ещё нет.
+                await fs.mkdir(AVATARS_DIR, {recursive: true,});
+
+                // Название файла содержит ID пользователя.
+                const fileName = `${decodedData.userId}${extension}`;
+                const filePath = path.join(AVATARS_DIR, fileName);
+
+                // Сохраняем сам файл.
                 await fs.writeFile(filePath, avatarBuffer);
+                const avatarUrl = `/uploads/avatars/${fileName}`;
 
-                let avatarUrl =`/uploads/avatars/${fileName}`;
-                users[userIndex].avatarUrl = avatarUrl;
+                // Сохраняем путь к файлу в PostgreSQL.
+                const updateResult = await pool.query(
+                    `UPDATE users
+                     SET avatar_url = $1
+                     WHERE id = $2
+                     RETURNING avatar_url AS "avatarUrl"`,
 
-                await saveNoteToFile(USERS_FILE,users);
-                return sendResponse(res, 200, {avatarUrl});
+                    [avatarUrl, decodedData.userId,]
+                );
 
+                return sendResponse(res, 200, {avatarUrl: updateResult.rows[0].avatarUrl,});
             }
-            catch (error){
-                console.log(error);
-                return sendResponse(res, 500, {message: 'Failed to save avatar'});
+            catch(error) {
+                console.error('Failed to save avatar:', error);
+                return sendResponse(res, 500, {message: 'Failed to save avatar',});
             }
-        })
+        });
+
         req.pipe(parser);
-        return ;
+        return;
     }
 
     else if(req.method === "GET" && pathname.startsWith('/uploads/avatars')){
@@ -1002,11 +1272,6 @@ const server = http.createServer(async(req, res) => {
 
 (async function start() {
     try {
-
-        await fs.mkdir(DATA_DIR, { recursive: true });
-
-        notes = await getNotesFromFile();
-        users = await getUsersFromFile();
         server.listen(port, () => {
             console.log(`Server started at port ${port}`)
         })

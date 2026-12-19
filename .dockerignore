@@ -1,0 +1,9 @@
+node_modules
+.git
+.idea
+.env
+.env.*
+npm-debug.log
+playwright-report
+test-results
+backups/

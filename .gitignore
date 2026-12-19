@@ -1,4 +1,6 @@
-
+.env
+.env.*
+backups/
 # Playwright
 node_modules/
 /test-results/

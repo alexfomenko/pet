@@ -101,6 +101,7 @@ test.describe('Reviews page', () => {
     );
     await page.locator('#searchBar').fill('');
     await clearSearchRequest;
+
     const sortRequest = page.waitForRequest((request) =>
       request.url().includes('sort=rating_low_to_high'),
     );

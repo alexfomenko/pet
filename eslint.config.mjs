@@ -19,7 +19,7 @@ export default defineConfig([
 
     // Серверный CommonJS-код
     {
-        files: ['myserver.js'],
+        files: ['myserver.js', 'db.js', 'scripts/**/*.js',],
         languageOptions: {
             sourceType: 'commonjs',
             globals: globals.node,
